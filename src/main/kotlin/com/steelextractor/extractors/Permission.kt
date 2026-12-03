@@ -5,16 +5,21 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.mojang.brigadier.tree.LiteralCommandNode
 import com.steelextractor.SteelExtractor
+import net.minecraft.commands.CommandSource
+import net.minecraft.commands.CommandSourceStack
+import net.minecraft.core.BlockPos
 import net.minecraft.server.MinecraftServer
-import net.minecraft.server.commands.OpCommand
 import net.minecraft.server.permissions.LevelBasedPermissionSet
+import net.minecraft.server.permissions.Permission
 import net.minecraft.server.permissions.PermissionLevel
 import net.minecraft.server.permissions.Permissions
+import net.minecraft.world.level.block.Blocks
+import net.minecraft.world.level.block.entity.CommandBlockEntity
 
 
 class Permission : SteelExtractor.Extractor {
     override fun fileName(): String {
-        return "steel-core/build/permissions_group.json";
+        return "steel-core/build/permissions_group.json"
     }
 
     override fun extract(server: MinecraftServer): JsonElement {
@@ -29,33 +34,33 @@ class Permission : SteelExtractor.Extractor {
         val perms = Array(5) { mutableSetOf<String>() }
         for (command in dispatcher.root.children) {
             for (i in 0..4) {
-                val source = server.createCommandSourceStack().withPermission(
-                    levels[i]
-                )
-                if (command.requirement.test(source)
-                ) {
-                    // Steel derives a command's root permission as `<namespace>.command.<literal>`.
-                    // A trailing `.*` would not match the bare root key, so emit the root key itself.
-                    perms[i].add("minecraft.command.${(command as LiteralCommandNode).literal}")
+                val source = server.createCommandSourceStack().withPermission(levels[i])
+                if (command.requirement.test(source)) {
+                    perms[i].add("minecraft:command.${(command as LiteralCommandNode).literal}")
                     break
                 }
             }
         }
-        // Vanilla `LevelBasedPermissionSet` grants entity selectors from GAMEMASTERS up. Steel
-        // splits that single vanilla permission into a basic and an advanced selector key, so
-        // grant both at the levels that pass the vanilla check.
+
+        // Move op and deop to the owner level to prevent them from allowing permission escalation.
+        val moveToOpPermission = arrayOf("minecraft:command.op", "minecraft:command.deop")
+        perms[3].removeIf { moveToOpPermission.contains(it) }
+        perms[4].addAll(moveToOpPermission)
         for (i in 0..4) {
             if (levels[i].hasPermission(Permissions.COMMANDS_ENTITY_SELECTORS)) {
-                perms[i].add("minecraft.selector")
-                perms[i].add("minecraft.selector.advanced")
+                perms[i].add("minecraft:selector")
+                perms[i].add("minecraft:selector.advanced")
             }
         }
         return JsonObject().apply {
             addProperty("default", PermissionLevel.ALL.serializedName)
-            addProperty("op", PermissionLevel.OWNERS.serializedName) // TODO extract the default from the minecraft code
-            addProperty("command_block", LevelBasedPermissionSet.GAMEMASTER.level().serializedName)
+            addProperty(
+                "op",
+                server.operatorUserPermissions().level().serializedName
+            )
+            addProperty("command_block", getCommandBlockLevel(server).serializedName)
             add("groups", JsonObject().apply {
-                val entries = PermissionLevel.entries;
+                val entries = PermissionLevel.entries
                 for (i in entries.indices) {
                     add(entries[i].serializedName, JsonObject().apply {
                         add("allow", JsonArray().apply {
@@ -70,5 +75,31 @@ class Permission : SteelExtractor.Extractor {
                 }
             })
         }
+    }
+
+    fun getCommandBlockLevel(server: MinecraftServer): PermissionLevel {
+        val level = server.overworld()
+        val pos = BlockPos.ZERO
+
+        val be = CommandBlockEntity(pos, Blocks.COMMAND_BLOCK.defaultBlockState())
+        be.setLevel(level)
+
+        // Source utilisée par le command block pour exécuter ses commandes
+        val source = be.commandBlock
+            .createCommandSourceStack(level, CommandSource.NULL)
+
+        return levelOf(source)
+    }
+
+    private fun levelOf(source: CommandSourceStack): PermissionLevel {
+        for (pl in listOf(
+            PermissionLevel.OWNERS, PermissionLevel.ADMINS,
+            PermissionLevel.GAMEMASTERS, PermissionLevel.MODERATORS
+        )) {
+            if (source.permissions().hasPermission(Permission.HasCommandLevel(pl))) { // à adapter
+                return pl
+            }
+        }
+        return PermissionLevel.ALL
     }
 }
